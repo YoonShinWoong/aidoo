@@ -25,11 +25,11 @@ async function main() {
     suggestedTitle: title, goal: request, latestRequest: request, latestReply: reply,
     messages: [{ role: 'user', text: request, timestamp: new Date(now).toISOString() }, { role: 'assistant', text: reply, timestamp: new Date(now).toISOString() }],
     updatedAt: now / 1000 - (i * 8 + 2) * 60, status: i === 0 ? 'working' : i === 3 ? 'recent' : 'reply',
-    sourcePath: '', codexHome: '', orcaHandle: i < 2 ? `demo-${i}` : '', inOrca: i < 2, orcaWorktree: '', cwdMissing: false,
+    sourcePath: '', codexHome: '', orcaHandle: i < 2 ? `demo-${i}` : '', orcaOrphan: '', inOrca: i < 2, orcaWorktree: '', cwdMissing: false,
   }))
   const snapshot: Snapshot = {
     sessions, warnings: [], scannedAt: now, aiAvailable: true,
-    settings: { theme: 'system', workspaceRoots: ['/Users/demo/workspace'], pinnedFirst: true, closeOrcaOnDone: false },
+    settings: { theme: 'system', workspaceRoots: ['/Users/demo/workspace'], pinnedFirst: true, closeOrcaOnDone: false, removeWorkspaceOnDone: false },
     state: {
       'sample-0': { pinned: true, note: '다음: 작은 화면에서 프로젝트 목록 확인', ai: { title: '워크스페이스 기준으로 세션 묶기', summary: '프로젝트 루트를 기준으로 Claude Code와 Codex 세션을 모았습니다. 하위 폴더와 워크트리는 원래 프로젝트에 함께 표시됩니다.', nextAction: '여러 프로젝트를 오가며 목록과 검색 결과가 일치하는지 확인하기.', updatedAt: now / 1000 } },
       'sample-2': { pinned: true }, 'sample-5': { done: true },

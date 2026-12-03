@@ -167,9 +167,10 @@ function App() {
     } catch (error) { notify(errorMessage(error), true); return false }
   }
   async function toggleDone(s: Session) {
-    const done = !state[s.id]?.done
-    if (!await update(s.id, { done }) || !done || !data?.settings.closeOrcaOnDone || !s.orcaHandle) return
-    await perform(() => window.aidoo.closeOrca(s.id), 'Orca 탭도 닫았어요.')
+    const done = !state[s.id]?.done, settings = data?.settings
+    if (!await update(s.id, { done }) || !done) return
+    if (!(settings?.closeOrcaOnDone && (s.orcaHandle || s.orcaOrphan)) && !(settings?.removeWorkspaceOnDone && s.orcaWorktree)) return
+    await perform(async () => { const message = await window.aidoo.finishOrca(s.id); if (message) notify(message) })
     scan()
   }
   async function perform(action: () => Promise<unknown>, success?: string) {
@@ -291,6 +292,7 @@ function App() {
       <section className="settings-section"><h3>화면 테마</h3><p>시스템 설정을 따르면 macOS 테마 변경에 맞춰 자동으로 바뀝니다.</p><div className="theme-options">{([['system','시스템 설정 따르기',Monitor],['light','라이트',Sun],['dark','다크',Moon]] as const).map(([value,label,Icon]) => <button key={value} aria-pressed={(data?.settings.theme || 'system') === value} className={(data?.settings.theme || 'system') === value ? 'selected' : ''} disabled={settingsBusy} onClick={() => changeSettings({ theme: value })}><Icon size={21}/><span>{label}</span>{(data?.settings.theme || 'system') === value && <Check size={13}/>}</button>)}</div></section>
       <SettingSwitch id="pinned-first-label" title="이어 할 일 먼저 보기" description="핀으로 고정한 대화를 목록 맨 위에 모아요. 끄면 고른 정렬 기준만 적용해요." checked={pinnedFirst} disabled={settingsBusy} onChange={pinnedFirst => changeSettings({ pinnedFirst })}/>
       <SettingSwitch id="close-orca-label" title="완료하면 Orca 탭 닫기" description="완료 처리할 때 그 대화가 열린 Orca 탭을 닫아요. 대화 기록은 남아서 언제든 다시 열 수 있고, 에이전트가 작업 중이면 닫지 않아요." checked={!!data?.settings.closeOrcaOnDone} disabled={settingsBusy} onChange={closeOrcaOnDone => changeSettings({ closeOrcaOnDone })}/>
+      <SettingSwitch id="remove-workspace-label" title="완료하면 Orca 워크스페이스 지우기" description="완료 처리할 때 그 대화의 Orca 워크스페이스 폴더까지 지워요. 브랜치와 커밋은 남아요. 커밋하지 않은 변경이 있거나, 같은 워크스페이스에 완료하지 않은 대화가 있거나, 프로젝트 기본 폴더면 지우지 않아요." checked={!!data?.settings.removeWorkspaceOnDone} disabled={settingsBusy} onChange={removeWorkspaceOnDone => changeSettings({ removeWorkspaceOnDone })}/>
       <section className="settings-section"><h3>프로젝트 상위 폴더</h3><p>바로 아래 폴더를 하나의 프로젝트로 묶습니다. 예: <code>workspace/my-app/src</code> → <code>my-app</code><br/>Orca·Git 워크트리는 원래 프로젝트와 함께 표시합니다.</p><div className="workspace-roots">{data?.settings.workspaceRoots.map(root => <div className="workspace-root" key={root}><Folder size={16}/><span title={root}>{shortPath(root)}</span><button className="icon-button" aria-label={`${root} 제거`} disabled={settingsBusy} onClick={() => changeSettings({ workspaceRoots: data.settings.workspaceRoots.filter(p => p !== root) })}><X size={15}/></button></div>)}</div><button className="button secondary" disabled={settingsBusy} onClick={addWorkspace}><Plus size={14}/> 상위 폴더 추가</button></section>
       <div className="settings-footer"><span>변경 사항은 자동으로 저장됩니다.</span><button className="button primary" onClick={() => setShowSettings(false)}>완료</button></div>
     </div></div>}

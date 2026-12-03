@@ -21,7 +21,7 @@ function changeNotes<T>(action: () => Promise<T>): Promise<T> {
   return result
 }
 const renamePending = new Set<string>()
-let settings: Settings = { theme: 'system', workspaceRoots: [path.join(home, 'workspace')], pinnedFirst: true, closeOrcaOnDone: false }
+let settings: Settings = { theme: 'system', workspaceRoots: [path.join(home, 'workspace')], pinnedFirst: true, closeOrcaOnDone: false, removeWorkspaceOnDone: false }
 let scanning: Promise<any> | null = null
 let saving = Promise.resolve()
 const aiPending = new Set<string>()
@@ -66,6 +66,41 @@ async function orcaAction(session: Session, command: 'switch' | 'rename', title?
     throw new Error('Orca 탭 연결이 변경됐습니다. 새로고침 후 다시 시도해 주세요.')
   }
 }
+type OrcaTerminal = { handle: string; tabId?: string; orphaned?: boolean; worktreeId?: string; ptyId?: string; agentIdentity?: string }
+async function orcaTerminals(): Promise<OrcaTerminal[]> {
+  const { stdout } = await run(orcaCLI, ['terminal', 'list', '--limit', '500', '--json'], 5000)
+  return JSON.parse(stdout).result?.terminals || []
+}
+// Orca can keep an agent's process running after its tab closes, so a terminal that outlives its tab is closed on its own.
+async function closeOrcaTerminal(handle: string) {
+  let args: string[] | null
+  try { args = orcaCloseArgs(handle, await orcaTerminals()) } catch { throw new Error('Orca에 연결하지 못해서 탭을 닫지 못했어요.') }
+  if (!args) throw new Error('Orca 탭이 이미 닫혔거나 바뀌었어요. 새로고침해 주세요.')
+  try {
+    if (!JSON.parse((await run(orcaCLI, args, 15000)).stdout).ok) throw new Error('refused')
+    if (args.includes('--tab') && (await orcaTerminals()).some(t => t.handle === handle))
+      await run(orcaCLI, ['terminal', 'close', '--terminal', handle, '--json'], 15000)
+  } catch { throw new Error('Orca 탭을 닫지 못했어요. 새로고침 후 다시 시도해 주세요.') }
+}
+async function workspaceRemovalBlocker(session: Session) {
+  const id = session.orcaWorktree
+  if (!id) return 'Orca 워크스페이스 밖에서 실행한 대화예요.'
+  let worktree: { path?: string; isMainWorktree?: boolean } | undefined, terminals: OrcaTerminal[]
+  try {
+    worktree = JSON.parse((await run(orcaCLI, ['worktree', 'show', '--worktree', `id:${id}`, '--json'], 10000)).stdout).result?.worktree
+    terminals = await orcaTerminals()
+  } catch { return 'Orca에 연결하지 못했어요.' }
+  if (!worktree?.path || worktree.isMainWorktree !== false) return '프로젝트 기본 폴더라 지우지 않아요.'
+  if ([...sessions.values()].some(s => s.id !== session.id && s.orcaWorktree === id && !state[s.id]?.done))
+    return '같은 워크스페이스에 완료하지 않은 다른 대화가 있어요.'
+  const own = new Set([session.orcaHandle, session.orcaOrphan])
+  if (terminals.some(t => t.agentIdentity && !own.has(t.handle) && (t.worktreeId || String(t.ptyId).split('@@')[0]) === id))
+    return '같은 워크스페이스에서 다른 에이전트가 실행 중이에요.'
+  try {
+    if ((await run('/usr/bin/git', ['-C', worktree.path, 'status', '--porcelain'], 10000)).stdout.trim()) return '커밋하지 않은 변경이 있어요.'
+  } catch { return 'Git 상태를 확인하지 못했어요.' }
+  return ''
+}
 function configureIPC() {
   ipcMain.handle('notes-list', () => Object.values(notes).sort((a, b) => b.updatedAt - a.updatedAt))
   ipcMain.handle('notes-save', (_e, note) => changeNotes(async () => {
@@ -109,7 +144,7 @@ function configureIPC() {
       if (!['system', 'light', 'dark'].includes(patch.theme)) throw new Error('유효하지 않은 테마')
       next.theme = patch.theme
     }
-    for (const key of ['pinnedFirst', 'closeOrcaOnDone'] as const) {
+    for (const key of ['pinnedFirst', 'closeOrcaOnDone', 'removeWorkspaceOnDone'] as const) {
       if (!(key in patch)) continue
       if (typeof patch[key] !== 'boolean') throw new Error('유효하지 않은 설정')
       next[key] = patch[key]
@@ -153,24 +188,31 @@ function configureIPC() {
     if (typeof title !== 'string' || !title.trim() || title.length > 180) throw new Error('이름은 1~180자로 입력해 주세요.')
     await orcaAction(getSession(id), 'rename', title.trim())
   })
-  ipcMain.handle('close-orca', async (_e, id) => {
+  ipcMain.handle('finish-orca', async (_e, id) => {
     const session = getSession(id)
-    if (!session.orcaHandle) throw new Error('현재 연결된 Orca 탭이 없어요.')
-    if (session.status === 'working') throw new Error('에이전트가 작업 중이라 Orca 탭은 닫지 않았어요.')
-    let args: string[] | null
-    try {
-      const { stdout } = await run(orcaCLI, ['terminal', 'list', '--limit', '500', '--json'], 5000)
-      args = orcaCloseArgs(session.orcaHandle, JSON.parse(stdout).result?.terminals || [])
-    } catch { throw new Error('Orca에 연결하지 못해서 탭을 닫지 못했어요.') }
-    if (!args) throw new Error('Orca 탭이 이미 닫혔거나 바뀌었어요. 새로고침해 주세요.')
-    try {
-      const { stdout } = await run(orcaCLI, args, 15000)
-      if (!JSON.parse(stdout).ok) throw new Error('refused')
-    } catch { throw new Error('Orca 탭을 닫지 못했어요. 새로고침 후 다시 시도해 주세요.') }
+    if (session.status === 'working') throw new Error('에이전트가 작업 중이라 Orca는 그대로 뒀어요.')
+    const blocker = settings.removeWorkspaceOnDone ? await workspaceRemovalBlocker(session) : ''
+    if (settings.removeWorkspaceOnDone && !blocker) {
+      try {
+        if (!JSON.parse((await run(orcaCLI, ['worktree', 'rm', '--worktree', `id:${session.orcaWorktree}`, '--json'], 60000)).stdout).ok) throw new Error('refused')
+      } catch { throw new Error('Orca 워크스페이스를 지우지 못했어요. Orca에서 상태를 확인해 주세요.') }
+      return 'Orca 워크스페이스도 지웠어요. 브랜치는 남겨 뒀어요.'
+    }
+    const handle = session.orcaHandle || session.orcaOrphan
+    if (settings.closeOrcaOnDone && handle) {
+      await closeOrcaTerminal(handle)
+      return blocker ? `Orca 탭만 닫았어요. ${blocker}` : 'Orca 탭도 닫았어요.'
+    }
+    return blocker ? `워크스페이스는 남겨 뒀어요. ${blocker}` : ''
   })
   ipcMain.handle('open-session', async (_e, id) => {
     const session = getSession(id)
     if (session.orcaHandle) { await orcaAction(session, 'switch'); return }
+    if (session.orcaOrphan) {
+      if (session.status === 'working') throw new Error('탭 없이 남은 에이전트가 아직 작업 중이에요. 끝난 뒤 다시 열어 주세요.')
+      // An agent left running without a tab still holds the session, so a resumed copy would open read-only.
+      await closeOrcaTerminal(session.orcaOrphan)
+    }
     if (!existsSync(session.cwd)) throw new Error('대화를 실행하던 폴더가 지워져서 이어갈 수 없어요.')
     const command = await resumeCommand(session)
     if (session.orcaWorktree) {
@@ -256,6 +298,7 @@ else {
         settings.workspaceRoots = saved.workspaceRoots
       if (typeof saved.pinnedFirst === 'boolean') settings.pinnedFirst = saved.pinnedFirst
       if (typeof saved.closeOrcaOnDone === 'boolean') settings.closeOrcaOnDone = saved.closeOrcaOnDone
+      if (typeof saved.removeWorkspaceOnDone === 'boolean') settings.removeWorkspaceOnDone = saved.removeWorkspaceOnDone
     } catch { /* first launch uses the system theme */ }
     nativeTheme.themeSource = settings.theme
     nativeTheme.on('updated', () => win?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#141414' : '#f7f7f7'))

@@ -15,7 +15,7 @@ const LIMIT = 500
 type Row = Record<string, any>
 type Turn = 'open' | 'ended' | ''
 interface Parsed { cwd: string; title: string; messages: Message[]; turn: Turn; activeAt: number }
-interface Link { handle: string; title: string; workspacePath: string }
+interface Link { handle: string; title: string; workspacePath: string; orphaned: boolean }
 interface Worktree { id: string; path: string }
 const cache = new Map<string, { version: string; parsed: Parsed }>()
 
@@ -140,9 +140,9 @@ async function orcaJSON(args: string[]) {
 }
 // Split panes may hold unrelated work, so only a tab holding nothing but this terminal is closed whole.
 export function orcaCloseArgs(handle: string, terminals: Row[]) {
-  const tabId = terminals.find(t => t.handle === handle)?.tabId
-  if (!tabId) return null
-  const alone = terminals.filter(t => t.tabId === tabId).length === 1
+  const terminal = terminals.find(t => t.handle === handle)
+  if (!terminal?.tabId) return null
+  const alone = !terminal.orphaned && terminals.filter(t => t.tabId === terminal.tabId).length === 1
   return ['terminal', 'close', '--terminal', handle, ...(alone ? ['--tab'] : []), '--json']
 }
 export function containingWorktree(cwd: string, worktrees: Worktree[]) {
@@ -187,7 +187,7 @@ async function orcaLinks(warnings: string[]) {
           const vault = tab.aiVaultTitle
           if (!vault?.sessionId || !['claude', 'codex'].includes(vault.agent)) continue
           links.set(`${vault.agent}:${vault.sessionId}`, {
-            handle: byPty.get(tab.ptyId)?.handle || '',
+            handle: byPty.get(tab.ptyId)?.handle || '', orphaned: !!byPty.get(tab.ptyId)?.orphaned,
             title: tab.customTitle || vault.title || tab.title || '',
             workspacePath: byPty.get(tab.ptyId)?.worktreePath || ''
           })
@@ -303,7 +303,7 @@ async function session(agent: Agent, sid: string, file: string, codexHome: strin
     goal: compact(first, 400), latestRequest: compact(requests.at(-1)?.text || '', 600),
     latestReply: compact(replies.at(-1)?.text || '', 1000), messages: parsed.messages,
     updatedAt, status: sessionStatus(agent, parsed.turn, parsed.messages.at(-1)?.role, live.get(sid), Date.now() / 1000 - Math.max(updatedAt, modifiedAt)),
-    sourcePath: file, codexHome, orcaHandle: link?.handle || '', inOrca: !!link,
+    sourcePath: file, codexHome, orcaHandle: link && !link.orphaned ? link.handle : '', orcaOrphan: link?.orphaned ? link.handle : '', inOrca: !!link && !link.orphaned,
     orcaWorktree: containingWorktree(cwd, worktrees), cwdMissing: !existsSync(cwd)
   }
 }
@@ -315,7 +315,7 @@ export async function collect(workspaceRoots: string[] = [path.join(home, 'works
       const terminal = terminals.find(t => t.handle === handle)
       if (!terminal) continue
       const known = links.get(`${agent}:${sid}`)
-      links.set(`${agent}:${sid}`, { handle, title: known?.title || terminal.title || '', workspacePath: terminal.worktreePath || known?.workspacePath || '' })
+      links.set(`${agent}:${sid}`, { handle, orphaned: !!terminal.orphaned, title: known?.title || terminal.title || '', workspacePath: terminal.worktreePath || known?.workspacePath || '' })
     }
   const sessions = new Map<string, Session>()
   const roots = [...new Set([path.join(home, '.claude/projects'),
