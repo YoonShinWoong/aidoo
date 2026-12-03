@@ -1,5 +1,7 @@
 import { app, BrowserWindow, ipcMain, shell, clipboard, Tray, Menu, nativeImage, nativeTheme, dialog } from 'electron'
 import { promises as fs, existsSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import { collect, findCLI, orcaCLI, orcaCloseArgs, resumeCommand, run, home } from './collector'
 import type { Session, SessionState, AiSummary, Settings, Note } from '../shared/types'
@@ -21,11 +23,12 @@ function changeNotes<T>(action: () => Promise<T>): Promise<T> {
   return result
 }
 const renamePending = new Set<string>()
-let settings: Settings = { theme: 'system', workspaceRoots: [path.join(home, 'workspace')], pinnedFirst: true, closeOrcaOnDone: false, removeWorkspaceOnDone: false }
+let settings: Settings = { theme: 'system', workspaceRoots: [path.join(home, 'workspace')], pinnedFirst: true, closeOrcaOnDone: false, archiveWorkspaceOnDone: false }
 let scanning: Promise<any> | null = null
 let saving = Promise.resolve()
 const aiPending = new Set<string>()
 
+const exec = promisify(execFile)
 function statePath() { return path.join(app.getPath('userData'), 'session-state.json') }
 function getSession(id: unknown) {
   if (typeof id !== 'string' || !sessions.has(id)) throw new Error('세션을 찾지 못했습니다. 새로고침해 주세요.')
@@ -82,23 +85,28 @@ async function closeOrcaTerminal(handle: string) {
       await run(orcaCLI, ['terminal', 'close', '--terminal', handle, '--json'], 15000)
   } catch { throw new Error('Orca 탭을 닫지 못했어요. 새로고침 후 다시 시도해 주세요.') }
 }
-async function workspaceRemovalBlocker(session: Session) {
+// The Orca CLI has no archive flag, so the runtime method behind `orca worktree set` is called through Orca's own client.
+async function setOrcaArchived(worktreeId: string, archived: boolean) {
+  const client = path.join(path.dirname(orcaCLI), '../app.asar.unpacked/out/cli/runtime/client.js')
+  if (!existsSync(client)) throw new Error('이 Orca 버전에서는 워크스페이스를 목록에서 숨길 수 없어요.')
+  const script = "const { RuntimeClient } = require(process.argv[1]); new RuntimeClient().call('worktree.set', " +
+    "{ worktree: process.argv[2], isArchived: process.argv[3] === 'true' }).then(r => { process.stdout.write(JSON.stringify({ ok: !!r.ok })); process.exit(0) }, () => process.exit(1))"
+  const { stdout } = await exec(process.execPath, ['-e', script, client, `id:${worktreeId}`, String(archived)],
+    { encoding: 'utf8', timeout: 30000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } })
+  if (!JSON.parse(stdout).ok) throw new Error('Orca가 워크스페이스 보관을 거절했어요.')
+}
+async function archiveBlocker(session: Session) {
   const id = session.orcaWorktree
   if (!id) return 'Orca 워크스페이스 밖에서 실행한 대화예요.'
-  let worktree: { path?: string; isMainWorktree?: boolean } | undefined, terminals: OrcaTerminal[]
+  let worktree: { isMainWorktree?: boolean } | undefined, terminals: OrcaTerminal[]
   try {
     worktree = JSON.parse((await run(orcaCLI, ['worktree', 'show', '--worktree', `id:${id}`, '--json'], 10000)).stdout).result?.worktree
     terminals = await orcaTerminals()
   } catch { return 'Orca에 연결하지 못했어요.' }
-  if (!worktree?.path || worktree.isMainWorktree !== false) return '프로젝트 기본 폴더라 지우지 않아요.'
-  if ([...sessions.values()].some(s => s.id !== session.id && s.orcaWorktree === id && !state[s.id]?.done))
-    return '같은 워크스페이스에 완료하지 않은 다른 대화가 있어요.'
+  if (!worktree || worktree.isMainWorktree !== false) return '프로젝트 기본 폴더예요.'
   const own = new Set([session.orcaHandle, session.orcaOrphan])
   if (terminals.some(t => t.agentIdentity && !own.has(t.handle) && (t.worktreeId || String(t.ptyId).split('@@')[0]) === id))
     return '같은 워크스페이스에서 다른 에이전트가 실행 중이에요.'
-  try {
-    if ((await run('/usr/bin/git', ['-C', worktree.path, 'status', '--porcelain'], 10000)).stdout.trim()) return '커밋하지 않은 변경이 있어요.'
-  } catch { return 'Git 상태를 확인하지 못했어요.' }
   return ''
 }
 function configureIPC() {
@@ -144,7 +152,7 @@ function configureIPC() {
       if (!['system', 'light', 'dark'].includes(patch.theme)) throw new Error('유효하지 않은 테마')
       next.theme = patch.theme
     }
-    for (const key of ['pinnedFirst', 'closeOrcaOnDone', 'removeWorkspaceOnDone'] as const) {
+    for (const key of ['pinnedFirst', 'closeOrcaOnDone', 'archiveWorkspaceOnDone'] as const) {
       if (!(key in patch)) continue
       if (typeof patch[key] !== 'boolean') throw new Error('유효하지 않은 설정')
       next[key] = patch[key]
@@ -191,19 +199,16 @@ function configureIPC() {
   ipcMain.handle('finish-orca', async (_e, id) => {
     const session = getSession(id)
     if (session.status === 'working') throw new Error('에이전트가 작업 중이라 Orca는 그대로 뒀어요.')
-    const blocker = settings.removeWorkspaceOnDone ? await workspaceRemovalBlocker(session) : ''
-    if (settings.removeWorkspaceOnDone && !blocker) {
-      try {
-        if (!JSON.parse((await run(orcaCLI, ['worktree', 'rm', '--worktree', `id:${session.orcaWorktree}`, '--json'], 60000)).stdout).ok) throw new Error('refused')
-      } catch { throw new Error('Orca 워크스페이스를 지우지 못했어요. Orca에서 상태를 확인해 주세요.') }
-      return 'Orca 워크스페이스도 지웠어요. 브랜치는 남겨 뒀어요.'
-    }
     const handle = session.orcaHandle || session.orcaOrphan
-    if (settings.closeOrcaOnDone && handle) {
-      await closeOrcaTerminal(handle)
-      return blocker ? `Orca 탭만 닫았어요. ${blocker}` : 'Orca 탭도 닫았어요.'
+    const blocker = settings.archiveWorkspaceOnDone ? await archiveBlocker(session) : ''
+    const archive = settings.archiveWorkspaceOnDone && !blocker
+    if (handle && (settings.closeOrcaOnDone || archive)) await closeOrcaTerminal(handle)
+    if (archive) {
+      try { await setOrcaArchived(session.orcaWorktree, true) } catch { throw new Error('Orca 목록에서 워크스페이스를 숨기지 못했어요.') }
+      return 'Orca 목록에서 워크스페이스를 숨겼어요. 폴더와 브랜치는 그대로예요.'
     }
-    return blocker ? `워크스페이스는 남겨 뒀어요. ${blocker}` : ''
+    const closed = handle && settings.closeOrcaOnDone ? 'Orca 탭도 닫았어요.' : ''
+    return blocker ? `${closed} 워크스페이스는 목록에 남겨 뒀어요. ${blocker}`.trim() : closed
   })
   ipcMain.handle('open-session', async (_e, id) => {
     const session = getSession(id)
@@ -212,6 +217,12 @@ function configureIPC() {
       if (session.status === 'working') throw new Error('탭 없이 남은 에이전트가 아직 작업 중이에요. 끝난 뒤 다시 열어 주세요.')
       // An agent left running without a tab still holds the session, so a resumed copy would open read-only.
       await closeOrcaTerminal(session.orcaOrphan)
+    }
+    if (session.orcaWorktree) {
+      try {
+        const { stdout } = await run(orcaCLI, ['worktree', 'show', '--worktree', `id:${session.orcaWorktree}`, '--json'], 10000)
+        if (JSON.parse(stdout).result?.worktree?.isArchived) await setOrcaArchived(session.orcaWorktree, false)
+      } catch { /* resuming still works in a hidden workspace or in Terminal */ }
     }
     if (!existsSync(session.cwd)) throw new Error('대화를 실행하던 폴더가 지워져서 이어갈 수 없어요.')
     const command = await resumeCommand(session)
@@ -298,7 +309,7 @@ else {
         settings.workspaceRoots = saved.workspaceRoots
       if (typeof saved.pinnedFirst === 'boolean') settings.pinnedFirst = saved.pinnedFirst
       if (typeof saved.closeOrcaOnDone === 'boolean') settings.closeOrcaOnDone = saved.closeOrcaOnDone
-      if (typeof saved.removeWorkspaceOnDone === 'boolean') settings.removeWorkspaceOnDone = saved.removeWorkspaceOnDone
+      if (typeof saved.archiveWorkspaceOnDone === 'boolean') settings.archiveWorkspaceOnDone = saved.archiveWorkspaceOnDone
     } catch { /* first launch uses the system theme */ }
     nativeTheme.themeSource = settings.theme
     nativeTheme.on('updated', () => win?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#141414' : '#f7f7f7'))
