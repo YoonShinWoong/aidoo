@@ -87,6 +87,8 @@ export function parseRecords(lines: string[], agent: Agent): Parsed {
       if (row.type === 'session_meta') parsed.cwd = p.cwd || ''
       if (row.type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(p.type))
         parsed.turn = p.type === 'task_started' ? 'open' : 'ended'
+      // Reopening a thread rewrites its settings and index time, so only model items count as activity.
+      if (row.type === 'response_item') parsed.activeAt = Math.max(parsed.activeAt, Date.parse(row.timestamp) / 1000 || 0)
       if (row.type !== 'response_item' || p.type !== 'message' || !['user', 'assistant'].includes(p.role)) continue
       role = p.role
       text = contentText(p.content)
@@ -295,7 +297,7 @@ async function session(agent: Agent, sid: string, file: string, codexHome: strin
   const first = requests[0]?.text || ''
   const suggestedTitle = compact(first.split('\n').find(l => l.trim()) || originalTitle, 52) || '새 작업'
   const modifiedAt = (await fs.stat(file)).mtimeMs / 1000
-  let updatedAt = meta.updated_at || parsed.activeAt || modifiedAt
+  let updatedAt = parsed.activeAt || meta.updated_at || modifiedAt
   if (updatedAt > 100000000000) updatedAt /= 1000
   return {
     id: `${agent}:${sid}`, sessionId: sid, agent, cwd, projectPath: link?.workspacePath || cwd,

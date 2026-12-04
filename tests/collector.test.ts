@@ -141,3 +141,11 @@ test('running Codex terminals are tied to the thread they resumed or hold open, 
     'p30', `n/Users/x/.codex/sessions/2026/11/26/rollout-2026-11-26T12-35-02-${c}.jsonl`].join('\n')
   assert.deepEqual([...codexTerminals(args, env, files)], [[a, 'term_one'], [b, 'term_two']])
 })
+test('reopening a Codex thread does not count as new activity', () => {
+  const rows = [
+    { type: 'response_item', timestamp: '2026-12-02T03:01:38.059Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] } },
+    { type: 'event_msg', timestamp: '2026-12-02T03:01:38.168Z', payload: { type: 'task_complete' } },
+    { type: 'event_msg', timestamp: '2026-12-03T02:34:28.705Z', payload: { type: 'thread_settings_applied' } }
+  ]
+  assert.equal(parseRecords(rows.map(r => JSON.stringify(r)), 'codex').activeAt, Date.parse('2026-12-02T03:01:38.059Z') / 1000)
+})
